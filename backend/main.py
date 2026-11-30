@@ -32,11 +32,15 @@ def get_session_id(request: Request, response: Response) -> str:
     sid = request.cookies.get("session_id")      # 先看有没有纸条
     if not sid:                                  # 第一次来，没有——发一张
         sid = uuid.uuid4().hex                    # 一串随机、不重复的 id
-        response.set_cookie(
-            "session_id", sid,
-            httponly=True, samesite="lax",
-            max_age=60 * 60 * 24 * 30,            # 记 30 天
-        )
+
+    # ★ 每次请求都重发 cookie，实现「滑动续期」。
+    # 原代码只在新建 session 时 set_cookie，有效期从签发那一刻硬算 30 天，
+    # 到期后浏览器直接丢弃 → 后端发新 uuid → 历史记录看起来"凭空消失"。
+    response.set_cookie(
+        "session_id", sid,
+        httponly=True, samesite="lax",
+        max_age=60 * 60 * 24 * 30,                # 每用一次续 30 天
+    )
     return sid
 
 
