@@ -32,30 +32,36 @@ jobs:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
-          # 关键：timeout 是 SSH 会话本身的超时，不设会落到偏小的默认值，
-          # 长构建容易被无声掐断，日志只剩一句 Process exited with status 1
+          # timeout 是 SSH 连接/会话超时，command_timeout 是命令执行超时
           timeout: 30m
           command_timeout: 30m
-          script_stop: true
+          # 关键：关掉 action 自带的 set -e。
+          # appleboy 用 sh(dash) 执行脚本，set -e 命中失败会静默退出，
+          # 日志只剩一句 "Process exited with status 1"，查不出是哪条命令挂的，
+          # 连 ERR trap 都不会被安装。下面的脚本改为每条命令显式 || die。
+          script_stop: false
           script: |
-            set -e
-            # 出错时打印具体行号，别只剩一句 "exited with status 1"
-            # （只在 bash 下生效；万一被 sh/dash 执行也不会因此报错）
-            if [ -n "$BASH_VERSION" ]; then
-              set -E
-              trap 'echo "[FAIL] line $LINENO exited with $?"' ERR
-            fi
+            # 故意不写 set -e。任何失败都会经过 die()，日志里必定留下可读的 [FAIL] 行。
+            # die 顺带打印 shell / 当前目录，方便区分"脚本出错"和"目录/环境不对"。
+            die() { echo "[FAIL] $*"; echo "[FAIL] shell=$0 pwd=$(pwd 2>/dev/null) line_of_caller"; exit 1; }
+            step() { echo ""; echo "===== $* ====="; }
 
-            cd /root/zero-to-tech
+            step "env"
+            echo "shell=$0 bash=${BASH_VERSION:-none}"
+            echo "user=$(id -un 2>/dev/null) home=${HOME:-?} cwd=$(pwd 2>/dev/null)"
+            echo "trigger=${{ github.event_name }} sha=${{ github.sha }}"
 
-            echo "===== [1/8] sync code ====="
-            git fetch origin main
+            REPO=/root/zero-to-tech
+            cd "$REPO" || die "cd $REPO 失败（目录不存在或权限不足）"
+
+            step "[1/8] sync code"
+            git fetch origin main || die "git fetch 失败（deploy key 或网络）"
             # 先记下这次到底改了哪些文件，reset 之后再算就算不出来了
-            CHANGED="$(git diff --name-only HEAD origin/main || true)"
+            CHANGED="$(git diff --name-only HEAD origin/main 2>/dev/null || true)"
             echo "--- changed files ---"
             echo "${CHANGED:-<none>}"
-            git reset --hard origin/main
-            git log --oneline -1
+            git reset --hard origin/main || die "git reset --hard 失败"
+            echo "head=$(git log --oneline -1)"
 
             # 判断哪些步骤需要跑（省时间，也避免无谓重启打断在线请求）
             NEED_BACKEND=0
@@ -64,79 +70,77 @@ jobs:
             if echo "$CHANGED" | grep -q '^backend/requirements\.txt$'; then NEED_DEPS=1; fi
             # 手动触发时没有 diff，按"全都重做"处理
             if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-              NEED_BACKEND=1; NEED_DEPS=1
+              NEED_BACKEND=1
+              NEED_DEPS=1
             fi
             echo "NEED_BACKEND=$NEED_BACKEND NEED_DEPS=$NEED_DEPS"
 
-            echo "===== [2/8] backend deps (pip install) ====="
-            cd /root/zero-to-tech/backend
-            if [ ! -x .venv/bin/python ]; then
-              echo "[FAIL] .venv/bin/python not found - python venv missing"
-              exit 1
-            fi
+            step "[2/8] backend deps (pip install)"
+            # 用绝对路径，不依赖 cd，排除工作目录是坑
+            PY="$REPO/backend/.venv/bin/python"
+            [ -x "$PY" ] || die "venv python 不可执行：$PY（venv 缺失或被 reset 破坏）"
+            echo "python=$("$PY" -V 2>&1)"
             if [ "$NEED_DEPS" = "1" ]; then
-              # 用 python -m pip 而不是 .venv/bin/pip，绕开脚本 shebang / 可执行位的坑
-              rc=0
-              .venv/bin/python -m pip install --no-cache-dir -q -r requirements.txt || rc=$?
-              echo "pip install rc=$rc"
-              if [ "$rc" != "0" ]; then
-                echo "[FAIL] 依赖安装失败，后端未重启（旧进程还在跑，站点不受影响）"
-                exit 1
-              fi
-              .venv/bin/python -m pip check || echo "[WARN] pip check 有冲突，见上一行"
+              "$PY" -m pip install --no-cache-dir -q -r "$REPO/backend/requirements.txt" \
+                || die "pip install 失败（后端未重启，旧进程仍在跑，站点不受影响）"
+              "$PY" -m pip check || echo "[WARN] pip check 有冲突，见上一行"
+              echo "pip install ok"
             else
               echo "requirements.txt unchanged, skip"
             fi
 
-            echo "===== [3/8] restart backend + health check ====="
-            # .env 只在服务器上，不进 git，重启后由 python-dotenv 读取
+            step "[3/8] restart backend + health check"
             if [ "$NEED_BACKEND" = "1" ]; then
-              rc=0
-              systemctl restart zero-backend || rc=$?
-              echo "systemctl restart rc=$rc"
-              if [ "$rc" != "0" ]; then
-                echo "[FAIL] restart 返回非 0，最近 20 行日志："
+              if ! systemctl restart zero-backend; then
                 journalctl -u zero-backend -n 20 --no-pager || true
-                exit 1
+                die "systemctl restart 失败（见上方日志）"
               fi
+              echo "systemctl restart ok"
               ok=0
-              for i in $(seq 1 30); do
+              i=1
+              while [ "$i" -le 30 ]; do
                 if curl -fsS "http://127.0.0.1:8000/api/history?limit=1" >/dev/null 2>&1; then
-                  echo "backend healthy after ${i} tries"
+                  echo "backend healthy after $i tries"
                   ok=1
                   break
                 fi
+                i=$((i + 1))
                 sleep 2
               done
               if [ "$ok" != "1" ]; then
-                echo "[FAIL] 健康检查 60s 未通过，最近 40 行日志："
                 journalctl -u zero-backend -n 40 --no-pager || true
-                exit 1
+                die "健康检查 60s 未通过（见上方日志）"
               fi
             else
               echo "backend/ unchanged, skip restart"
             fi
-            cd /root/zero-to-tech
 
-            echo "===== [4/8] load node (nvm) ====="
+            step "[4/8] load node (nvm)"
+            cd "$REPO" || die "cd $REPO 失败"
             # 关键：非交互式 SSH 不加载 ~/.bashrc，nvm 必须手工 source
-            export NVM_DIR="$HOME/.nvm"
-            if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi
-            if ! command -v node >/dev/null 2>&1; then
-              # 兜底：nvm.sh 没生效时，直接用 nvm 里最新版本目录
-              export PATH="$(ls -d "$NVM_DIR"/versions/node/*/bin 2>/dev/null | sort -V | tail -1):$PATH"
+            export NVM_DIR="${HOME:-/root}/.nvm"
+            if [ -s "$NVM_DIR/nvm.sh" ]; then
+              . "$NVM_DIR/nvm.sh"
+            else
+              echo "[WARN] $NVM_DIR/nvm.sh 不存在，尝试 PATH 兜底"
             fi
+            if ! command -v node >/dev/null 2>&1; then
+              NODEBIN="$(ls -d "$NVM_DIR"/versions/node/*/bin 2>/dev/null | sort -V | tail -1)"
+              if [ -n "$NODEBIN" ]; then export PATH="$NODEBIN:$PATH"; fi
+            fi
+            command -v node >/dev/null 2>&1 || die "node 未找到（nvm 未安装或 PATH 异常）"
             echo "node=$(node -v) npm=$(npm -v)"
 
-            echo "===== [5/8] node version check (next 15 needs >= 18.18) ====="
-            node -e "const v=process.versions.node.split('.').map(Number);const ok=v[0]>18||(v[0]===18&&v[1]>=18);if(!ok){console.error('NODE VERSION TOO OLD: '+process.versions.node+' ; need >= 18.18');process.exit(1)}console.log('node version OK: '+process.versions.node)"
+            step "[5/8] node version check (next 15 needs >= 18.18)"
+            node -e "const v=process.versions.node.split('.').map(Number);const ok=v[0]>18||(v[0]===18&&v[1]>=18);if(!ok){console.error('NODE VERSION TOO OLD: '+process.versions.node+' ; need >= 18.18');process.exit(1)}console.log('node version OK: '+process.versions.node)" \
+              || die "node 版本低于 18.18"
 
-            echo "===== [6/8] npm install ====="
+            step "[6/8] npm install"
             # 服务器访问官方源慢时，取消下一行注释换国内镜像
             # npm config set registry https://registry.npmmirror.com
-            npm install --no-audit --no-fund
+            npm install --no-audit --no-fund || die "npm install 失败"
 
-            echo "===== [7/8] npm run build (next build -> out/) ====="
+            step "[7/8] npm run build (next build -> out/)"
             # 服务器内存小（2G + 4G swap），堆上限别设太大，否则易被 OOM kill
             export NODE_OPTIONS=--max-old-space-size=1536
             # 备份当前产物，构建失败自动回滚，避免线上目录被清空
@@ -146,14 +150,13 @@ jobs:
               rm -rf .out_prev
               echo "build ok"
             else
-              echo "[FAIL] build failed, rolling back previous out"
               rm -rf out
               if [ -d .out_prev ]; then mv .out_prev out; fi
-              exit 1
+              die "build 失败，已回滚上一版 out/"
             fi
 
-            echo "===== [8/8] verify static output ====="
-            test -f out/index.html || { echo "[FAIL] out/index.html missing - check next.config.mjs has output:'export'"; exit 1; }
+            step "[8/8] verify static output"
+            [ -f out/index.html ] || die "out/index.html 缺失，检查 next.config.mjs 是否 output:'export'"
             ls -lh out | head -20
             du -sh out
 
