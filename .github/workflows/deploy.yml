@@ -1,8 +1,11 @@
 # ============================================================
-# Auto Deploy —— push 后自动 SSH 到服务器：git pull + npm install + next build
+# Auto Deploy —— push 后自动 SSH 到服务器：
+#   git pull -> npm install -> next build -> pip install -> systemctl restart
 # 位置：仓库根目录 .github/workflows/deploy.yml
 # 说明：Next.js 已配置 output: 'export'，构建产物是 out/（纯静态）
-#       脚本内加了 [n/6] 进度标记，失败时看日志最后一行标记即可定位
+#       脚本内加了 [n/8] 进度标记，失败时看日志最后一行标记即可定位
+# 触发：push 到 main（提交信息带 [skip ci] 则不触发）
+#       或在 GitHub Actions 页面点 "Run workflow" 手动触发（不产生空提交）
 # ============================================================
 
 name: Auto Deploy
@@ -11,30 +14,50 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch: {} # 手动触发：网页上点一下就能重新部署当前 main
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false # 排队而不是取消，避免两次部署交替改 out/ 打架
 
 jobs:
   deploy:
-    name: Pull code & build on server
+    name: Pull code, build frontend, restart backend
     runs-on: ubuntu-latest
     steps:
-      - name: SSH to server, git pull & rebuild
+      - name: SSH to server, deploy
         uses: appleboy/ssh-action@v1.0.3
         with:
           host: ${{ secrets.SERVER_HOST }}
           username: ${{ secrets.SERVER_USER }}
           key: ${{ secrets.SERVER_SSH_KEY }}
           script_stop: true
-          command_timeout: 20m
+          command_timeout: 25m
           script: |
             set -e
             cd /root/zero-to-tech
 
-            echo "===== [1/6] sync code ====="
+            echo "===== [1/8] sync code ====="
             git fetch origin main
+            # 先记下这次到底改了哪些文件，reset 之后再算就算不出来了
+            CHANGED="$(git diff --name-only HEAD origin/main || true)"
+            echo "--- changed files ---"
+            echo "${CHANGED:-<none>}"
             git reset --hard origin/main
             git log --oneline -1
 
-            echo "===== [2/6] load node (nvm) ====="
+            # 判断哪些步骤需要跑（省时间，也避免无谓重启打断在线请求）
+            NEED_BACKEND=0
+            NEED_DEPS=0
+            if echo "$CHANGED" | grep -q '^backend/'; then NEED_BACKEND=1; fi
+            if echo "$CHANGED" | grep -q '^backend/requirements\.txt$'; then NEED_DEPS=1; fi
+            # 手动触发时没有 diff，按"全都重做"处理
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              NEED_BACKEND=1; NEED_DEPS=1
+            fi
+            echo "NEED_BACKEND=$NEED_BACKEND NEED_DEPS=$NEED_DEPS"
+
+            echo "===== [2/8] load node (nvm) ====="
             # 关键：非交互式 SSH 不加载 ~/.bashrc，nvm 必须手工 source
             export NVM_DIR="$HOME/.nvm"
             if [ -s "$NVM_DIR/nvm.sh" ]; then . "$NVM_DIR/nvm.sh"; fi
@@ -44,16 +67,16 @@ jobs:
             fi
             echo "node=$(node -v) npm=$(npm -v)"
 
-            echo "===== [3/6] node version check (next 15 needs >= 18.18) ====="
+            echo "===== [3/8] node version check (next 15 needs >= 18.18) ====="
             node -e "const v=process.versions.node.split('.').map(Number);const ok=v[0]>18||(v[0]===18&&v[1]>=18);if(!ok){console.error('NODE VERSION TOO OLD: '+process.versions.node+' ; need >= 18.18');process.exit(1)}console.log('node version OK: '+process.versions.node)"
 
-            echo "===== [4/6] npm install ====="
+            echo "===== [4/8] npm install ====="
             # 服务器访问官方源慢时，取消下一行注释换国内镜像
             # npm config set registry https://registry.npmmirror.com
             npm install --no-audit --no-fund
 
-            echo "===== [5/6] npm run build (next build -> out/) ====="
-            # 服务器内存小（1.7G 无 swap），堆上限别设太大，否则易被 OOM kill
+            echo "===== [5/8] npm run build (next build -> out/) ====="
+            # 服务器内存小（2G + 4G swap），堆上限别设太大，否则易被 OOM kill
             export NODE_OPTIONS=--max-old-space-size=1536
             # 备份当前产物，构建失败自动回滚，避免线上目录被清空
             rm -rf .out_prev
@@ -68,9 +91,46 @@ jobs:
               exit 1
             fi
 
-            echo "===== [6/6] verify static output ====="
+            echo "===== [6/8] verify static output ====="
             test -f out/index.html || { echo "!! out/index.html missing - check next.config.mjs has output:'export'"; exit 1; }
             ls -lh out | head -20
             du -sh out
 
-            # nginx 直接读 /root/zero-to-tech/out，静态产物无需重启服务
+            echo "===== [7/8] backend deps (pip install) ====="
+            cd /root/zero-to-tech/backend
+            if [ ! -x .venv/bin/pip ]; then
+              echo "!! .venv/bin/pip missing - python venv not found"
+              exit 1
+            fi
+            if [ "$NEED_DEPS" = "1" ]; then
+              .venv/bin/pip install --no-cache-dir -q -r requirements.txt
+              .venv/bin/pip check || echo "!! pip check reported issues (see above)"
+              echo "deps updated"
+            else
+              echo "requirements.txt unchanged, skip"
+            fi
+
+            echo "===== [8/8] restart backend + health check ====="
+            # .env 只在服务器上，不进 git，重启后由 python-dotenv 读取
+            if [ "$NEED_BACKEND" = "1" ]; then
+              systemctl restart zero-backend
+              ok=0
+              for i in $(seq 1 20); do
+                if curl -fsS "http://127.0.0.1:8000/api/history?limit=1" >/dev/null 2>&1; then
+                  echo "backend healthy after ${i} tries"
+                  ok=1
+                  break
+                fi
+                sleep 2
+              done
+              if [ "$ok" != "1" ]; then
+                echo "!! backend health check failed, last 40 log lines:"
+                journalctl -u zero-backend -n 40 --no-pager || true
+                exit 1
+              fi
+            else
+              echo "backend/ unchanged, skip restart"
+            fi
+
+            # 前端是静态产物，nginx 直接读 /root/zero-to-tech/out，不需要重载
+            echo "===== deploy done ====="
