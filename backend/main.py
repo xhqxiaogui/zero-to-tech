@@ -18,6 +18,7 @@ ALLOWED_ORIGINS = (
 ).split(",")
 
 
+# 2026-12-08 迁移到新服务器 121.43.172.165，本次改动仅用于验证 CI 全链路部署
 app = FastAPI()
 init_db()
 
